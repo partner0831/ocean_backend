@@ -15,6 +15,10 @@ subtensor = bittensor.subtensor()
 
 router = APIRouter()
 votes_list_router = APIRouter()
+subnet_id = 66  # adjust this if needed
+sub = bittensor.AsyncSubtensor()  # correct async class
+
+# ✅ Get DynamicInfo for the subnet
 
 def is_miner(coldkey: str) -> bool:
     return any(["coldkey"] == coldkey for miner in MOCK_MINERS)
@@ -31,11 +35,6 @@ async def get_next_uid():
 
 @router.post("/", response_model=VoteResponse)
 async def submit_vote(vote: VoteCreateRequest):
-    # 🔍 Check if coldkey exists in the user collection
-    coldkey_exists = await coldkeys_user_collection.find_one({"coldkey": vote.coldkey})
-    if not coldkey_exists:
-        raise HTTPException(status_code=404, detail="Coldkey not found in user database")
-
     # ❌ Prevent miners from voting
     if is_miner(vote.coldkey):
         raise HTTPException(status_code=403, detail="Miner can't vote")
@@ -217,12 +216,8 @@ async def sync_stakes():
 @router.get("/api/stakes")
 async def get_stakes():
     try:
-        subnet_id = 66  # adjust this if needed
-        sub = bittensor.AsyncSubtensor()  # correct async class
-
-        # ✅ Get DynamicInfo for the subnet
+  
         subnet_info = await sub.subnet(netuid=subnet_id)
-
         cursor = coldkeys_user_collection.find()
         results = []
         total_tao = 0.0
