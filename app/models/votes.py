@@ -32,3 +32,7 @@ class VerifyResponse(BaseModel):
     verified: bool
     coldkey: str
     message: str = None
+
+class SubnetModel(BaseModel):
+    netuid: int
+    user_liquidity_enabled: bool
