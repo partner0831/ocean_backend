@@ -1,10 +1,12 @@
 from fastapi import APIRouter
 from app.db.mock_data import SUBNET_WEIGHTS, LIQUIDITY_DATA, VOTE_WEIGHTS, COLOR_PALETTE
 
-from app.db.mongodb import subnet_collection, votes_collection
-
+from app.db.mongodb import subnet_collection, votes_collection, total_liquidity_collection
+import bittensor
 
 router = APIRouter()
+sub = bittensor.AsyncSubtensor()  # correct async class
+
 
 @router.get("/votes_summary")
 async def get_votes_summary():
@@ -64,4 +66,37 @@ async def get_votes_summary():
 
 @router.get("/liquidity_summary")
 async def get_liquidity_summary():
-    return LIQUIDITY_DATA
+    try:
+        # 1. Fetch all total_liquidity_collection documents
+        subnets = await total_liquidity_collection.find().to_list(None)
+        if not subnets:
+            return []
+
+        liquidity_data = []
+        color_index = 0
+
+        for i, subnet in enumerate(subnets):
+
+            netuid = subnet.get("netuid")
+            stake = subnet.get("total_tao")
+            # subnet_info = await sub.subnet(netuid=netuid)
+
+            total_tao = stake
+            # subnet_info = await sub.subnet(netuid=netuid)
+            # Pick color in round-robin fashion
+            subnet_color = subnet.get("color") or COLOR_PALETTE[i % len(COLOR_PALETTE)]
+            color_index += 1
+
+            # 2. Format into required structure
+            liquidity_data.append({
+                "id": netuid,
+                "name": f"Subnet {netuid}",
+                "value": total_tao,
+                "color": subnet_color
+            })
+
+        return liquidity_data
+
+    except Exception as e:
+        print(f"Error fetching liquidity summary: {e}")
+        raise HTTPException(status_code=500, detail="Failed to fetch liquidity summary")

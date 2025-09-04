@@ -6,4 +6,4 @@ db = client["voting_db"]
 votes_collection = db["votes"]
 coldkeys_user_collection = db["coldkeys_user"]  # New collection
 subnet_collection = db["subnets"]
-
+total_liquidity_collection = db["liquities"]
