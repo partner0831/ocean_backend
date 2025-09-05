@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException
 from datetime import datetime
 from app.models.votes import VoteCreateRequest, VoteResponse, Weight, VerifyRequest, VerifyResponse
-from app.db.mongodb import votes_collection, coldkeys_user_collection
+from app.db.mongodb import votes_collection, coldkeys_user_collection, total_liquidity_collection
 from app.db.mock_data import MOCK_MINERS
 from typing import List
 from binascii import unhexlify
@@ -150,13 +150,14 @@ subnet_router = APIRouter()
 
 @subnet_router.get("/{subnet_id}/votes")
 async def get_subnet_votes(subnet_id: int):
-    """Get all votes that contain the specified subnet_id in their weights array"""
+    """Get all votes for the subnet_id and fetch total_tao for the subnet."""
+    
+    # 1. Fetch votes from votes_collection
     cursor = votes_collection.find({"weights.id": subnet_id})
     votes = []
     async for doc in cursor:
-        # Filter weights to only include the requested subnet_id
         filtered_weights = [w for w in doc.get("weights", []) if w.get("id") == subnet_id]
-        
+
         vote_data = {
             "id": str(doc["_id"]),
             "date": doc.get("date"),
@@ -166,14 +167,20 @@ async def get_subnet_votes(subnet_id: int):
             "liquidity": doc.get("liquidity"),
             "apy": doc.get("apy"),
             "uid": doc.get("uid"),
-            "message": doc.get("message", doc.get("sign", "")),  # Handle both old and new field names
+            "message": doc.get("message", doc.get("sign", "")),  # Support old & new fields
             "signature": doc.get("signature", "")
         }
         votes.append(vote_data)
     
+    # 2. Fetch total_tao for this subnet_id from total_liquidity_collection
+    total_tao_doc = await total_liquidity_collection.find_one({"netuid": subnet_id})
+    total_tao = total_tao_doc.get("total_tao") if total_tao_doc else 0
+
+    # 3. Return combined data
     return {
         "subnet_id": subnet_id,
         "total_votes": len(votes),
+        "total_tao": total_tao,
         "votes": votes
     }
 
