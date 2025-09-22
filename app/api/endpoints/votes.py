@@ -49,7 +49,7 @@ async def submit_vote(vote: VoteCreateRequest):
 
     # 🧠 Get miner info if needed
     miner_info = get_miner_info(vote.coldkey) if role == "miner" else None
-    liquidity = miner_info["liquidity"] if miner_info else 0/vote
+    liquidity = miner_info["liquidity"] if miner_info else 0
     apy = miner_info["apy"] if miner_info else 0
     uid = await get_next_uid()
 
