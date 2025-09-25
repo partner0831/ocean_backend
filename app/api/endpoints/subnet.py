@@ -204,15 +204,11 @@ async def save_total_liquidity(subnetID: int):
 
 @router.get("/subnetLiquidity/total")
 async def get_subnet_liquidity(min_relative_width: float = Query(0.0, ge=0.0)):
-    """
-    For ALL priced subnets (0..128), compute TAO LP totals belonging to SN-66 coldkeys.
-    Returns ONLY a dict mapping { subnet_id: total_tao } (rounded to 9 decimals).
-    """
     try:
         st = bt.AsyncSubtensor(network="finney")
         await st.initialize()
 
-        # Pin block (coherent queries)
+        # Pin block (coherent reads)
         try:
             head_block = await st.block
             block_hash = await st.determine_block_hash(block=head_block, block_hash=None, reuse_block=True)
@@ -220,87 +216,111 @@ async def get_subnet_liquidity(min_relative_width: float = Query(0.0, ge=0.0)):
             head_block = None
             block_hash = None
 
-        # SN-66 coldkeys (owners filter)
+        # SN-66 coldkeys
         mg66 = await st.metagraph(netuid=66, lite=True)
         ck_set = set(str(ck) for ck in (mg66.coldkeys or []))
         if not ck_set:
             await st.close()
             return {}
 
-        # Subnets + prices
-        subnets = list(range(0, 129))
-        prices = await asyncio.gather(*(_fetch_price_P(st, u, block_hash) for u in subnets))
-        price_map: Dict[int, float] = {u: P for u, P in zip(subnets, prices) if P > 0.0 and math.isfinite(P)}
-        if not price_map:
-            await st.close()
-            return {}
+        # Priceable subnets
+        all_subnets = list(range(0, 129))
+        prices = await asyncio.gather(*(_fetch_price_P(st, u, block_hash) for u in all_subnets))
+        price_map: Dict[int, float] = {u: P for u, P in zip(all_subnets, prices) if P > 0.0 and math.isfinite(P)}
 
         fast = await _has_fast_path(st)
-        results: Dict[int, float] = {uid: 0.0 for uid in price_map}  # total only
+        totals: Dict[int, float] = {uid: 0.0 for uid in all_subnets}  # initialize all to 0.0
 
-        if fast:
-            async def _one(uid: int) -> Tuple[int, float]:
-                try:
-                    all_positions = await st.substrate.query(
-                        module="Swap",
-                        storage_function="LiquidityPositions",
-                        params=[uid],
-                        block_hash=block_hash,
-                    )
-                except Exception:
-                    return uid, 0.0
-
-                owned = []
-                for p in all_positions or []:
-                    owner = None
+        if price_map:
+            if fast:
+                async def _one(uid: int) -> Tuple[int, float]:
                     try:
-                        owner = getattr(p, "owner", None)
-                    except Exception:
-                        pass
-                    if owner is None and isinstance(p, dict):
-                        owner = p.get("owner")
-                    if owner and str(owner) in ck_set:
-                        owned.append(p)
-
-                a, b = _sum_active_inactive_tao(owned, price_map[uid], min_relative_width)
-                return uid, a + b
-
-            tasks = [asyncio.create_task(_one(uid)) for uid in price_map.keys()]
-            for fut in asyncio.as_completed(tasks):
-                uid, tot = await fut
-                results[uid] = tot
-
-        else:
-            sem = asyncio.Semaphore(256)
-            
-            async def _ck_uid(ck: str, uid: int) -> Tuple[int, float]:
-                async with sem:
-                    try:
-                        positions = await st.get_liquidity_list(
-                            wallet=_StubWallet(ck),
-                            netuid=uid,
-                            block=head_block,
-                            reuse_block=True,
+                        all_positions = await st.substrate.query(
+                            module="Swap",
+                            storage_function="LiquidityPositions",
+                            params=[uid],
+                            block_hash=block_hash,
                         )
                     except Exception:
-                        positions = None
-                    a, b = _sum_active_inactive_tao(positions or [], price_map[uid], min_relative_width)
+                        return uid, 0.0
+
+                    owned = []
+                    for p in all_positions or []:
+                        owner = None
+                        try:
+                            owner = getattr(p, "owner", None)
+                        except Exception:
+                            pass
+                        if owner is None and isinstance(p, dict):
+                            owner = p.get("owner")
+                        if owner and str(owner) in ck_set:
+                            owned.append(p)
+
+                    a, b = _sum_active_inactive_tao(owned, price_map[uid], min_relative_width)
                     return uid, a + b
 
-            pairs = [(ck, uid) for uid in price_map for ck in ck_set]
-            tasks = [asyncio.create_task(_ck_uid(ck, uid)) for ck, uid in pairs]
-            for fut in asyncio.as_completed(tasks):
-                uid, tot = await fut
-                results[uid] += tot
-            print(f"Error: {results}")
+                tasks = [asyncio.create_task(_one(uid)) for uid in price_map.keys()]
+                for fut in asyncio.as_completed(tasks):
+                    uid, tot = await fut
+                    totals[uid] = tot
+
+            else:
+                sem = asyncio.Semaphore(256)
+
+                async def _ck_uid(ck: str, uid: int) -> Tuple[int, float]:
+                    async with sem:
+                        try:
+                            positions = await st.get_liquidity_list(
+                                wallet=_StubWallet(ck),
+                                netuid=uid,
+                                block=head_block,
+                                reuse_block=True,
+                            )
+                        except Exception:
+                            positions = None
+                        a, b = _sum_active_inactive_tao(positions or [], price_map[uid], min_relative_width)
+                        return uid, a + b
+
+                pairs = [(ck, uid) for uid in price_map for ck in ck_set]
+                tasks = [asyncio.create_task(_ck_uid(ck, uid)) for ck, uid in pairs]
+                for fut in asyncio.as_completed(tasks):
+                    uid, tot = await fut
+                    totals[uid] += tot
 
         await st.close()
 
-        # Round + sort by total descending and return ONLY the mapping
+        # Round & sort
         totals_sorted: Dict[int, float] = dict(
-            sorted(((uid, round(total, 9)) for uid, total in results.items()), key=lambda x: -x[1])
+            sorted(((uid, round(float(totals.get(uid, 0.0)), 9)) for uid in all_subnets),
+                   key=lambda x: -x[1])
         )
-        print(f"Error: {totals_sorted}")
+
+        # -------- SNAPSHOT WRITE: clear old docs, then insert current snapshot --------
+        now = datetime.utcnow()
+        docs = [
+            {
+                "netuid": uid,
+                # store with 8 decimals as in your example doc; change to 9 if you prefer
+                "total_tao": round(total, 8),
+                "updated_at": now,
+            }
+            for uid, total in totals_sorted.items()
+        ]
+
+        # Motor (async) vs PyMongo (sync) handling
+        is_async = asyncio.iscoroutinefunction(total_liquidity_collection.delete_many)
+
+        if is_async:
+            # Motor
+            await total_liquidity_collection.delete_many({})
+            if docs:
+                await total_liquidity_collection.insert_many(docs, ordered=False)
+        else:
+            # PyMongo
+            total_liquidity_collection.delete_many({})
+            if docs:
+                total_liquidity_collection.insert_many(docs, ordered=False)
+
         return totals_sorted
 
     except Exception as e:
