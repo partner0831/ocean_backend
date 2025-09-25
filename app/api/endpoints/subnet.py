@@ -1,19 +1,134 @@
-from fastapi import APIRouter, HTTPException
+# app/routers/liquidity.py
+from __future__ import annotations
+
+import math
+import asyncio
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+from fastapi import APIRouter, HTTPException, Query
+
+import bittensor as bt
+from bittensor.utils.balance import Balance, fixed_to_float
+from bittensor.utils.liquidity import LiquidityPosition
+
 from app.db.mongodb import subnet_collection, total_liquidity_collection
 from app.models.votes import SubnetModel
-import bittensor
-from datetime import datetime
 
 router = APIRouter()
-# Connect to the subtensor chain (read-only, no wallet needed)
-subtensor = bittensor.subtensor()
-sub = bittensor.AsyncSubtensor()  # correct async class
+
+# --------------------------------------------------------------------------------------
+# Helpers for price, position bounds, TAO valuation, and fast-path detection
+# --------------------------------------------------------------------------------------
+
+async def _fetch_price_P(st: bt.AsyncSubtensor, netuid: int, block_hash: Optional[str]) -> float:
+    for module, storage_fn in [
+        ("Swap", "AlphaSqrtPrice"),
+        ("Swap", "SqrtPriceAlpha"),
+        ("Swap", "SqrtPrice"),
+        ("Amm",  "AlphaSqrtPrice"),
+    ]:
+        try:
+            sp = await st.substrate.query(module, storage_fn, [netuid], block_hash=block_hash)
+            if sp is None:
+                continue
+            sqrt_p = fixed_to_float(sp)
+            P = float(sqrt_p) * float(sqrt_p)
+            if P > 0.0 and math.isfinite(P):
+                return P
+        except Exception:
+            continue
+    return 0.0
+
+def _pos_bounds(pos: LiquidityPosition | dict) -> Optional[Tuple[float, float]]:
+    try:
+        p_low = float(getattr(pos, "price_low", None) or (pos.get("price_low") if isinstance(pos, dict) else None))
+        p_high = float(getattr(pos, "price_high", None) or (pos.get("price_high") if isinstance(pos, dict) else None))
+    except Exception:
+        try:
+            s_low = float(getattr(pos, "sqrt_price_low", None) or (pos.get("sqrt_price_low") if isinstance(pos, dict) else None))
+            s_high = float(getattr(pos, "sqrt_price_high", None) or (pos.get("sqrt_price_high") if isinstance(pos, dict) else None))
+            p_low, p_high = s_low * s_low, s_high * s_high
+        except Exception:
+            return None
+    if (not math.isfinite(p_low) or not math.isfinite(p_high)
+        or p_low <= 0.0 or p_high <= 0.0 or p_high <= p_low):
+        return None
+    return p_low, p_high
+
+def _bal_to_tao(b: Balance) -> float:
+    try:
+        return float(b)
+    except Exception:
+        for attr in ("tao", "rao"):
+            try:
+                v = float(getattr(b, attr))
+                return v if attr == "tao" else v / 1e9
+            except Exception:
+                pass
+        return 0.0
+
+def _sum_active_inactive_tao(
+    positions: List[LiquidityPosition] | List[dict],
+    P: float,
+    min_relative_width: float = 0.0,
+) -> Tuple[float, float]:
+    P_bal = Balance.from_tao(P)
+    active = 0.0
+    inactive = 0.0
+    for pos in positions or []:
+        bounds = _pos_bounds(pos)
+        if not bounds:
+            continue
+        p_low, p_high = bounds
+        if min_relative_width > 0.0:
+            rel = (p_high - p_low) / P
+            if rel < min_relative_width:
+                continue
+        try:
+            if hasattr(pos, "to_token_amounts"):
+                _, tao_amt = pos.to_token_amounts(P_bal)
+                val = _bal_to_tao(tao_amt)
+            else:
+                continue
+        except Exception:
+            continue
+        if p_low < P < p_high:
+            active += val
+        else:
+            inactive += val
+    return float(active), float(inactive)
+
+async def _has_fast_path(st: bt.AsyncSubtensor) -> bool:
+    try:
+        md = await st.substrate.get_metadata()
+        storage = md.storage_functions.get("Swap")
+        return bool(storage and "LiquidityPositions" in {item.name for item in storage.values()})
+    except Exception:
+        return False
+
+# --------------------------------------------------------------------------------------
+# Wallet stubs (used only in fallback path)
+# --------------------------------------------------------------------------------------
+
+class _StubPublicKey:
+    def __init__(self, ss58_address: str):
+        self.ss58_address = ss58_address
+
+class _StubWallet:
+    def __init__(self, cold_ss58: str):
+        self._cold_ss58 = cold_ss58
+    @property
+    def coldkeypub(self) -> _StubPublicKey:
+        return _StubPublicKey(self._cold_ss58)
+
+# --------------------------------------------------------------------------------------
+# Existing routes (unchanged)
+# --------------------------------------------------------------------------------------
 
 @router.get("/fetch/subnets")
 def fetch_and_save_subnets():
-      # Fetch all subnet info from Bittensor
-    subnets_info = bittensor.subtensor.get_all_subnets_info()
-
+    subnets_info = bt.subtensor.get_all_subnets_info()
     saved_subnets = []
     for info in subnets_info:
         subnet_data = {
@@ -24,41 +139,27 @@ def fetch_and_save_subnets():
             "active": info.active,
             "block": info.block
         }
-
-        # Upsert into MongoDB to avoid duplicates
         subnet_collection.update_one(
             {"netuid": info.netuid},
             {"$set": subnet_data},
             upsert=True
         )
-
         saved_subnets.append(subnet_data)
-
     return {"saved_subnets": saved_subnets}
 
-# -----------------------
-# Route: Get Subnets from MongoDB
-# -----------------------
 @router.get("/get/subnets")
 def get_subnets(user_liquidity: bool = None):
-    subnets = list(subnet_collection.find({}, {"_id": 0}))  # exclude MongoDB _id
+    subnets = list(subnet_collection.find({}, {"_id": 0}))
     return {"subnets": subnets}
 
 @router.get("/get/enabluesubnet")
 async def say_hello():
-    # subnets_info = subtensor.get_all_subnets_info()
-
-    # return {"subnets": subnets_info}
-    ELIGIBLE_SUBNETS: list[SubnetModel] = []
-
+    ELIGIBLE_SUBNETS: List[SubnetModel] = []
     for netuid in range(1, 129):
         try:
-            hyperparams = subtensor.get_subnet_hyperparameters(netuid)
-            
-            # Access attribute directly
+            hyperparams = bt.subtensor.get_subnet_hyperparameters(netuid)
             if hyperparams.user_liquidity_enabled:
-                liquidity = subtensor.get_subnet_liquidity(netuid)
-                print(f"Error fetching subnet {liquidity}")
+                # optional: bt.subtensor.get_subnet_liquidity(netuid)
                 subnet_obj = SubnetModel(
                     netuid=netuid,
                     user_liquidity_enabled=hyperparams.user_liquidity_enabled,
@@ -68,52 +169,139 @@ async def say_hello():
                     {"$set": subnet_obj.dict()},
                     upsert=True
                 )
-
                 ELIGIBLE_SUBNETS.append(subnet_obj)
-
         except Exception as e:
             print(f"Error fetching subnet {netuid}: {e}")
-
     print(f"Eligible subnets: {ELIGIBLE_SUBNETS}")
-
 
 @router.get("/liquidity/{subnetID}")
 async def save_total_liquidity(subnetID: int):
     try:
-        # 1. Get all enabled subnets
-        # enabled_subnets = await subnet_collection.find({"user_liquidity_enabled": True}).to_list(None)
-        # netuids = [subnet["netuid"] for subnet in enabled_subnets]
-        # 2. Get metagraph for each subnet
         subnet_id = subnetID
-        metagraph = subtensor.metagraph(subnet_id)
-        subnet_info = await sub.subnet(netuid=subnet_id)
+        metagraph = bt.subtensor.metagraph(subnet_id)
         total_tao = 0.0
-        coldkey_updates = []
-
-        # 3. Loop through all UIDs in the metagraph
         for uid in range(len(metagraph.hotkeys)):
-            coldkey = metagraph.coldkeys[uid]
             stake = float(metagraph.stake[uid])
-
-            # Convert alpha -> tao for this stake
             total_tao += stake
-
-
-        # 4. Save total liquidity for this subnet
+        sub_async = bt.AsyncSubtensor("finney")
+        await sub_async.initialize()
+        subnet_info = await sub_async.subnet(netuid=subnet_id)
+        total_tao_converted = float(subnet_info.alpha_to_tao(total_tao))
+        await sub_async.close()
         await total_liquidity_collection.update_one(
             {"netuid": subnet_id},
-            {
-                "$set": {
-                    "netuid": subnet_id,
-                    "total_tao": round(float(subnet_info.alpha_to_tao(total_tao)), 8),
-                    "updated_at": datetime.utcnow()
-                }
-            },
+            {"$set": {"netuid": subnet_id, "total_tao": round(total_tao_converted, 8), "updated_at": datetime.utcnow()}},
             upsert=True
         )
-
-        return {"status": "success", "message": "Total liquidity saved for all subnets."}
-
+        return {"status": "success", "message": f"Total liquidity saved for subnet {subnet_id}."}
     except Exception as e:
         print(f"Error: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to save total liquidity: {str(e)}")
+
+# --------------------------------------------------------------------------------------
+# NEW: /subnetLiquidity/total — return ONLY { subnet_id: total_tao }
+# --------------------------------------------------------------------------------------
+
+@router.get("/subnetLiquidity/total")
+async def get_subnet_liquidity(min_relative_width: float = Query(0.0, ge=0.0)):
+    """
+    For ALL priced subnets (0..128), compute TAO LP totals belonging to SN-66 coldkeys.
+    Returns ONLY a dict mapping { subnet_id: total_tao } (rounded to 9 decimals).
+    """
+    try:
+        st = bt.AsyncSubtensor(network="finney")
+        await st.initialize()
+
+        # Pin block (coherent queries)
+        try:
+            head_block = await st.block
+            block_hash = await st.determine_block_hash(block=head_block, block_hash=None, reuse_block=True)
+        except Exception:
+            head_block = None
+            block_hash = None
+
+        # SN-66 coldkeys (owners filter)
+        mg66 = await st.metagraph(netuid=66, lite=True)
+        ck_set = set(str(ck) for ck in (mg66.coldkeys or []))
+        if not ck_set:
+            await st.close()
+            return {}
+
+        # Subnets + prices
+        subnets = list(range(0, 129))
+        prices = await asyncio.gather(*(_fetch_price_P(st, u, block_hash) for u in subnets))
+        price_map: Dict[int, float] = {u: P for u, P in zip(subnets, prices) if P > 0.0 and math.isfinite(P)}
+        if not price_map:
+            await st.close()
+            return {}
+
+        fast = await _has_fast_path(st)
+        results: Dict[int, float] = {uid: 0.0 for uid in price_map}  # total only
+
+        if fast:
+            async def _one(uid: int) -> Tuple[int, float]:
+                try:
+                    all_positions = await st.substrate.query(
+                        module="Swap",
+                        storage_function="LiquidityPositions",
+                        params=[uid],
+                        block_hash=block_hash,
+                    )
+                except Exception:
+                    return uid, 0.0
+
+                owned = []
+                for p in all_positions or []:
+                    owner = None
+                    try:
+                        owner = getattr(p, "owner", None)
+                    except Exception:
+                        pass
+                    if owner is None and isinstance(p, dict):
+                        owner = p.get("owner")
+                    if owner and str(owner) in ck_set:
+                        owned.append(p)
+
+                a, b = _sum_active_inactive_tao(owned, price_map[uid], min_relative_width)
+                return uid, a + b
+
+            tasks = [asyncio.create_task(_one(uid)) for uid in price_map.keys()]
+            for fut in asyncio.as_completed(tasks):
+                uid, tot = await fut
+                results[uid] = tot
+
+        else:
+            sem = asyncio.Semaphore(256)
+            
+            async def _ck_uid(ck: str, uid: int) -> Tuple[int, float]:
+                async with sem:
+                    try:
+                        positions = await st.get_liquidity_list(
+                            wallet=_StubWallet(ck),
+                            netuid=uid,
+                            block=head_block,
+                            reuse_block=True,
+                        )
+                    except Exception:
+                        positions = None
+                    a, b = _sum_active_inactive_tao(positions or [], price_map[uid], min_relative_width)
+                    return uid, a + b
+
+            pairs = [(ck, uid) for uid in price_map for ck in ck_set]
+            tasks = [asyncio.create_task(_ck_uid(ck, uid)) for ck, uid in pairs]
+            for fut in asyncio.as_completed(tasks):
+                uid, tot = await fut
+                results[uid] += tot
+            print(f"Error: {results}")
+
+        await st.close()
+
+        # Round + sort by total descending and return ONLY the mapping
+        totals_sorted: Dict[int, float] = dict(
+            sorted(((uid, round(total, 9)) for uid, total in results.items()), key=lambda x: -x[1])
+        )
+        print(f"Error: {totals_sorted}")
+        return totals_sorted
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
