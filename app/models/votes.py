@@ -11,6 +11,7 @@ class VoteCreateRequest(BaseModel):
     weights: List[Weight]
     message: str
     signature: str
+    stake: Optional[float] = None
     liquidity: Optional[float] = None
     apy: Optional[float] = None
 
@@ -21,6 +22,7 @@ class VoteResponse(BaseModel):
     role: Literal["miner", "holder"]
     weights: List[Weight]
     liquidity: Optional[float]
+    stake: Optional[float]
     apy: Optional[float]
 
 class VerifyRequest(BaseModel):
