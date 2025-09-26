@@ -204,6 +204,11 @@ async def save_total_liquidity(subnetID: int):
 
 @router.get("/subnetLiquidity/total")
 async def get_subnet_liquidity(min_relative_width: float = Query(0.0, ge=0.0)):
+    """
+    Compute TAO LP totals for all subnets (0..128) filtered to SN-66 owners.
+    - Returns ONLY { subnet_id: total_tao } (rounded to 9 decimals)
+    - Replaces DB snapshot with ONLY non-zero totals.
+    """
     try:
         st = bt.AsyncSubtensor(network="finney")
         await st.initialize()
@@ -295,16 +300,15 @@ async def get_subnet_liquidity(min_relative_width: float = Query(0.0, ge=0.0)):
                    key=lambda x: -x[1])
         )
 
-        # -------- SNAPSHOT WRITE: clear old docs, then insert current snapshot --------
+        # Keep ONLY non-zero totals for DB + API
+        # (if you want a tiny epsilon instead, change to: if total > 1e-12)
+        totals_nonzero: Dict[int, float] = {uid: total for uid, total in totals_sorted.items() if total > 0.0}
+
+        # -------- SNAPSHOT WRITE: clear old docs, then insert current NON-ZERO snapshot --------
         now = datetime.utcnow()
         docs = [
-            {
-                "netuid": uid,
-                # store with 8 decimals as in your example doc; change to 9 if you prefer
-                "total_tao": round(total, 8),
-                "updated_at": now,
-            }
-            for uid, total in totals_sorted.items()
+            {"netuid": uid, "total_tao": round(total, 8), "updated_at": now}
+            for uid, total in totals_nonzero.items()
         ]
 
         # Motor (async) vs PyMongo (sync) handling
@@ -321,7 +325,8 @@ async def get_subnet_liquidity(min_relative_width: float = Query(0.0, ge=0.0)):
             if docs:
                 total_liquidity_collection.insert_many(docs, ordered=False)
 
-        return totals_sorted
+        # Return ONLY non-zero totals
+        return totals_nonzero
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

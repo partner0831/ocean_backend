@@ -39,7 +39,9 @@ async def submit_vote(vote: VoteCreateRequest):
     if is_miner(vote.coldkey):
         raise HTTPException(status_code=403, detail="Miner can't vote")
 
-
+    metagraph = bittensor.subtensor.metagraph(subnet_id)
+    total_tao = 0.0
+    stake = float(metagraph.stake[vote.coldkey])
     role = "miner" if is_miner(vote.coldkey) else "holder"
 
     # ✅ Ensure weights sum to 1.0
@@ -62,6 +64,7 @@ async def submit_vote(vote: VoteCreateRequest):
         "sign": vote.signature,
         "weights": [w.dict() for w in vote.weights],
         "liquidity": liquidity,
+        "stake": stake,
         "apy": apy,
         "date": datetime.utcnow(),
         "uid": uid,
@@ -189,7 +192,7 @@ async def sync_stakes():
     try:
         metagraph = subtensor.metagraph(66)  # Subnet 66
         coldkey_updates = []
-
+        print(f"Error fetching subnet {metagraph}")
         for uid in range(len(metagraph.hotkeys)):
             coldkey = metagraph.coldkeys[uid]
             stake = float(metagraph.stake[uid])
@@ -225,6 +228,14 @@ async def get_stakes():
     try:
   
         subnet_info = await sub.subnet(netuid=subnet_id)
+        alpha_total = 0.0
+        votes_cursor = votes_collection.find()
+        async for doc in votes_cursor:
+            raw_stake = doc.get("stake", 0)
+            stake_val = _extract_stake_value(raw_stake)
+            if stake_val > 0:
+                alpha_total += stake_val
+
         cursor = coldkeys_user_collection.find()
         results = []
         total_tao = 0.0
@@ -247,7 +258,7 @@ async def get_stakes():
             "count": len(results),
             "subnet_id": subnet_id,
             "alpha_price": float(subnet_info.price),
-            "alpha_total": float(subnet_info.alpha_out),
+            "alpha_total": alpha_total,
             "total_tao": round(total_tao, 8),
             "coldkey_updates": results
         }
