@@ -11,7 +11,6 @@ class VoteCreateRequest(BaseModel):
     weights: List[Weight]
     message: str
     signature: str
-    stake: Optional[float] = None
     liquidity: Optional[float] = None
     apy: Optional[float] = None
 
